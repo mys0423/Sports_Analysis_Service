@@ -184,9 +184,10 @@ if "change_my_team" not in st.session_state:
     st.session_state.change_my_team = False
 
 
-from common.session import restore_login
+from common.session import restore_login, persist_login
 
-if restore_login():
+if restore_login() or st.session_state.get('login_user'):
+    persist_login()
     st.switch_page('pages/myteam.py')
 
 
@@ -285,6 +286,7 @@ with right:
                         st.session_state.my_team_external_id = my_team_id
 
                         # MY TEAM 페이지 이동
+                        persist_login()
                         st.switch_page("pages/myteam.py")
 
                     else:
@@ -303,6 +305,7 @@ with right:
                 "비회원 로그인",
                 use_container_width=True
             ):
+                st.session_state.pop("_explicit_logout", None)
                 st.session_state.login_user = None
                 st.session_state.nickname = None
                 st.session_state.my_team_external_id = None

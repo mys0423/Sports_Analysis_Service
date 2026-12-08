@@ -1,6 +1,7 @@
 # 세션(비활동시간)만료 - 자동 로그아웃
 import time
 import secrets
+import os
 import streamlit as st
 
 
@@ -14,10 +15,39 @@ WARNING_TIME = 60
 @st.cache_resource
 def login_server_instance():
     """A fresh UI process must not restore cookies from a previous run."""
-    return secrets.token_urlsafe(24)
+    # Resource-cache invalidation / code reload is not a server restart.
+    # Keep the identifier stable for this OS process even if Streamlit clears
+    # its caches. A newly launched process receives a fresh identifier.
+    from urllib.parse import urlparse
+    host = urlparse(st.context.url).hostname
+    if os.getenv('RENDER') or host not in ('localhost', '127.0.0.1', '::1'):
+        return 'hosted-v1'
+    return os.environ.setdefault(
+        f'FOOTBALL_UI_INSTANCE_{os.getpid()}', secrets.token_urlsafe(24)
+    )
 
 def clear_login_cookie():
-    st.html("""<script>document.cookie='football_login=; Path=/; Max-Age=0; SameSite=Lax';</script>""",unsafe_allow_javascript=True)
+    st.html(
+        """<script>
+        try {
+          sessionStorage.removeItem('football_login_ticket');
+          sessionStorage.removeItem('football_guest_instance');
+          sessionStorage.removeItem('football_restore_attempt');
+        } catch (_) {}
+        try {
+          localStorage.removeItem('football_login_ticket');
+          localStorage.removeItem('football_guest_instance');
+        } catch (_) {}
+        try {
+          const tail = location.protocol === 'https:' ? '; SameSite=None; Secure' : '; SameSite=Lax';
+          document.cookie = 'football_login=; Path=/; Max-Age=0; SameSite=Lax';
+          document.cookie = 'football_login=; Path=/; Max-Age=0' + tail;
+          document.cookie = 'football_guest=; Path=/; Max-Age=0; SameSite=Lax';
+          document.cookie = 'football_guest=; Path=/; Max-Age=0' + tail;
+        } catch (_) {}
+        </script>""",
+        unsafe_allow_javascript=True,
+    )
 
 
 def reset_previous_server_session():
@@ -32,41 +62,105 @@ def reset_previous_server_session():
 
 
 def redirect_to_login():
-    """Replace the old tab URL as well as the Streamlit page/session."""
     st.session_state.clear()
     st.session_state['_explicit_logout'] = True
     clear_login_cookie()
-    st.html('''<script>
-      window.location.replace('/');
-    </script>''', unsafe_allow_javascript=True)
-    st.stop()
+    st.switch_page('app.py')
+
+
+login_storage_component = st.components.v2.component(
+    name='football_login_storage',
+    html='<span aria-hidden="true"></span>',
+    js="""export default function(component) {
+      let ticket = '';
+      let guest = '';
+      let error = '';
+      const isHttps = location.protocol === 'https:';
+      const cookieAttrs = isHttps
+        ? '; Path=/; Max-Age=600; SameSite=None; Secure'
+        : '; Path=/; Max-Age=600; SameSite=Lax';
+
+      const readCookie = (name) => {
+        const prefix = name + '=';
+        const item = document.cookie.split(';').map(x => x.trim()).find(x => x.startsWith(prefix));
+        return item ? decodeURIComponent(item.slice(prefix.length)) : '';
+      };
+
+      const wantTicket = component.data?.ticket || '';
+      const wantGuest = component.data?.guest || '';
+
+      try {
+        if (wantTicket) {
+          document.cookie = 'football_login=' + encodeURIComponent(wantTicket) + cookieAttrs;
+        }
+        if (wantGuest) {
+          document.cookie = 'football_guest=' + encodeURIComponent(wantGuest) + cookieAttrs;
+        }
+        ticket = readCookie('football_login');
+        guest = readCookie('football_guest');
+      } catch (_) {}
+
+      try {
+        if (wantTicket) {
+          sessionStorage.setItem('football_login_ticket', wantTicket);
+          if (!ticket) ticket = sessionStorage.getItem('football_login_ticket') || '';
+        } else if (!ticket) {
+          ticket = sessionStorage.getItem('football_login_ticket') || '';
+        }
+        if (wantGuest) {
+          sessionStorage.setItem('football_guest_instance', wantGuest);
+          if (!guest) guest = sessionStorage.getItem('football_guest_instance') || '';
+        } else if (!guest) {
+          guest = sessionStorage.getItem('football_guest_instance') || '';
+        }
+      } catch (_) {}
+
+      try {
+        if (wantTicket) {
+          localStorage.setItem('football_login_ticket', wantTicket);
+          if (!ticket) ticket = localStorage.getItem('football_login_ticket') || '';
+        } else if (!ticket) {
+          ticket = localStorage.getItem('football_login_ticket') || '';
+        }
+        if (wantGuest) {
+          localStorage.setItem('football_guest_instance', wantGuest);
+          if (!guest) guest = localStorage.getItem('football_guest_instance') || '';
+        } else if (!guest) {
+          guest = localStorage.getItem('football_guest_instance') || '';
+        }
+      } catch (_) {}
+
+      if (wantTicket && ticket !== wantTicket) {
+        error = 'storage_blocked';
+      }
+      component.setStateValue('error', error);
+      component.setStateValue('guest', guest);
+      component.setStateValue('ticket', ticket);
+    }""",
+)
 
 
 def watch_server_restart():
-    # A disconnected Streamlit tab can keep its old DOM without running Python.
-    # Watch only local health; no Goal API or database calls are made here.
+    from urllib.parse import urlparse
+    if urlparse(st.context.url).hostname not in ('localhost','127.0.0.1','::1'):
+        return
+    import json
+    instance = json.dumps(login_server_instance())
     st.html('''<script>
-    if (['localhost','127.0.0.1','[::1]'].includes(location.hostname)
-        && !window.__footballRestartWatcher) {
-      window.__footballRestartWatcher = {disconnected:false, checking:false};
-      window.setInterval(async () => {
-        const state = window.__footballRestartWatcher;
-        if (state.checking) return;
-        state.checking = true;
-        try {
-          const response = await fetch('/_stcore/health', {
-            cache:'no-store', signal:AbortSignal.timeout(1500)
-          });
-          if (!response.ok) throw new Error('not ready');
-          if (state.disconnected) {
-            document.cookie='football_login=; Path=/; Max-Age=0; SameSite=Lax';
-            window.location.replace('/?restart=1');
-          }
-        } catch (_) { state.disconnected = true; }
-        finally { state.checking = false; }
-      }, 2000);
-    }
-    </script>''', unsafe_allow_javascript=True)
+    try {
+      const current = INSTANCE;
+      const previous = sessionStorage.getItem('football_server_instance');
+      sessionStorage.setItem('football_server_instance', current);
+      if (previous && previous !== current) {
+        sessionStorage.removeItem('football_login_ticket');
+        sessionStorage.removeItem('football_restore_attempt');
+        document.cookie='football_login=; Path=/; Max-Age=0; SameSite=Lax';
+        document.cookie='football_guest=; Path=/; Max-Age=0; SameSite=Lax';
+        window.location.replace('/?restart=1');
+      }
+    } catch (_) {}
+    </script>'''.replace('INSTANCE', instance), unsafe_allow_javascript=True)
+
 
 def restore_login():
     if st.session_state.get('_explicit_logout'):
@@ -74,8 +168,23 @@ def restore_login():
         return False
     if st.session_state.get('login_user'):
         return False
-    token=st.context.cookies.get('football_login')
-    if not token:return False
+    from urllib.parse import unquote
+    token=unquote(st.context.cookies.get('football_login') or '')
+    if not token:
+        stored = login_storage_component(
+            default={'ticket': None, 'guest': None, 'error': ''},
+            key='login_storage_read',
+            on_ticket_change=lambda: None,
+            on_guest_change=lambda: None,
+            on_error_change=lambda: None,
+        )
+        token = stored.ticket
+        if token is None:
+            st.stop()  # Wait for browser storage before deciding the user is logged out.
+        if not token:
+            if getattr(stored, 'guest', None) == login_server_instance():
+                st.session_state.guest = True
+            return False
     instance, separator, token = token.partition(':')
     if not separator or instance != login_server_instance():
         clear_login_cookie()
@@ -93,6 +202,7 @@ def restore_login():
         clear_login_cookie();return False
     except psycopg.Error:
         return False
+    st.session_state['_login_ticket']=instance+':'+token
     st.session_state.login_user={'user_id':str(user[0]),'username':user[1],'nickname':user[2]}
     st.session_state.nickname=user[2]
     st.session_state.my_team_external_id=user[3]
@@ -104,12 +214,39 @@ def persist_login():
     watch_server_restart()
     reset_previous_server_session()
     restore_login()
+    if not st.session_state.get('login_user'):
+        if st.context.cookies.get('football_guest') == login_server_instance():
+            st.session_state.guest = True
+        if st.session_state.get('guest'):
+            login_storage_component(
+                data={'guest': login_server_instance()},
+                default={'ticket': None, 'guest': None, 'error': ''},
+                key='guest_storage_write',
+                on_ticket_change=lambda: None,
+                on_guest_change=lambda: None,
+                on_error_change=lambda: None,
+            )
     user=st.session_state.get('login_user')
     if not user:return
     from src.backend.core.vote_token import issue_ticket
-    import json
-    token=json.dumps(login_server_instance()+':'+issue_ticket(user['user_id']))
-    st.html("""<script>document.cookie='football_login='+TOKEN+'; Path=/; Max-Age=600; SameSite=Lax'+(location.protocol==='https:'?'; Secure':'');</script>""".replace('TOKEN',token),unsafe_allow_javascript=True)
+    ticket=st.session_state.get('_login_ticket')
+    if not ticket:
+        ticket=login_server_instance()+':'+issue_ticket(user['user_id'])
+        st.session_state['_login_ticket']=ticket
+    stored=login_storage_component(
+        data={'ticket':ticket},
+        default={'ticket':None,'guest':None,'error':''},
+        key='login_storage_write',
+        on_ticket_change=lambda:None,
+        on_guest_change=lambda:None,
+        on_error_change=lambda:None,
+    )
+    if stored.error:
+        st.error('브라우저 쿠키 및 저장소를 사용할 수 없습니다. 사이트 쿠키/저장소 허용 후 다시 시도해주세요.')
+        st.stop()
+    if stored.ticket != ticket:
+        st.stop()
+
 
 
 def init_session_timer():
@@ -141,6 +278,7 @@ def get_remaining_time():
 def logout_user():
     """로그아웃 및 세션 초기화"""
 
+    st.session_state.pop('_login_ticket', None)
     st.session_state['_explicit_logout']=True
     clear_login_cookie()
     st.session_state.login_user = None
